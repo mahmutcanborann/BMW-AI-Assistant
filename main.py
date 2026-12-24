@@ -14,11 +14,12 @@ from tqdm import tqdm
 from langchain_community.document_loaders import PyPDFLoader, CSVLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
-from langchain_community.chat_models import ChatOllama
+from langchain_ollama import ChatOllama
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.retrievers import BM25Retriever
+import torch
 from sentence_transformers import CrossEncoder
 
 
@@ -45,6 +46,15 @@ VECTOR_FETCH_K = 24
 VECTOR_LAMBDA_MULT = 0.5
 FINAL_RERANK_TOP_K =10
 RRF_K = 60
+
+# Best cross-encoder score (raw logit) must reach this, otherwise the assistant declines.
+# Calibrate on real questions before relying on it.
+MIN_RELEVANCE_SCORE = float(os.getenv("MIN_RELEVANCE_SCORE", "-3.0"))
+
+# LLM query rewriting lowered retrieval accuracy in evaluate.py, so it is off by default.
+USE_LLM_REWRITE = os.getenv("USE_LLM_REWRITE", "0") == "1"
+
+NO_EVIDENCE_ANSWER = "Information not found in my resources."
 
 _RERANKER = None
 
@@ -146,8 +156,6 @@ def normalize_user_query(query: str) -> str:
     replacements = {
         "deries": "series",
         "seris": "series",
-        "car play": "apple carplay",
-        "carplay": "apple carplay",
         "head lights": "headlights",
         "open the headlights": "turn on the headlights",
         "open headlights": "turn on headlights",
@@ -157,11 +165,13 @@ def normalize_user_query(query: str) -> str:
         "open doors": "unlock and open the doors",
         "open the trunk": "open the tailgate trunk",
         "open trunk": "open the tailgate trunk",
-        "boot": "trunk tailgate",
     }
 
     for wrong, right in replacements.items():
         q = q.replace(wrong, right)
+    q = re.sub(r"\b(?:apple\s+)?car\s?play\b", "apple carplay", q)
+    q = re.sub(r"\bboot\b", "trunk tailgate", q)
+    q = re.sub(r"\b([1-8])-series\b", r"\1 series", q)
     q = re.sub(r"\bderies\b", "series", q)
     q = re.sub(r"\bseris\b", "series", q)
     q = re.sub(r"\bserie\b", "series", q)
@@ -248,6 +258,9 @@ def resolve_model_family(model: Optional[str]) -> Optional[str]:
     return model
 
 
+VARIANT_PATTERN = re.compile(r"\bm?([1-8])\d{2}(?:i|d|e|li|ld|le|xi|xd|ci)\b")
+
+
 def extract_model_info(query: str) -> Dict[str, Optional[str]]:
     q = query.lower().strip()
 
@@ -262,6 +275,11 @@ def extract_model_info(query: str) -> Dict[str, Optional[str]]:
         if re.search(pattern, q):
             found_model = normalize_model_name(model)
             break
+
+    if found_model is None or VARIANT_PATTERN.fullmatch(found_model):
+        variant = VARIANT_PATTERN.search(q)
+        if variant:
+            found_model = f"{variant.group(1)} series"
 
     if found_model in GENERATION_TO_FAMILY:
         found_generation = found_model
@@ -363,7 +381,7 @@ def deduplicate_by_page(docs):
     for doc in docs:
         key = (
             doc.metadata.get("source"),
-            doc.metadata.get("page")
+            doc.metadata.get("page", doc.metadata.get("chunk_id"))
         )
         if key not in unique:
             unique[key] = doc
@@ -486,6 +504,10 @@ def build_warning_note(
     return ""
 
 
+def tokenize_for_bm25(text: str) -> List[str]:
+    return re.findall(r"\w+", text.lower())
+
+
 def doc_key(doc) -> Tuple:
     return (
         doc.metadata.get("source"),
@@ -577,23 +599,19 @@ def split_and_tag_documents(manual_raw_docs, code_raw_docs):
 # =========================================================
 # VECTOR DB
 # =========================================================
-def build_or_load_vectorstore(all_splits, embedding_function):
-    if os.path.exists(CHROMA_PATH):
-        return Chroma(
+def build_vectorstore(all_splits, embedding_function, vectorstore=None):
+    if vectorstore is None:
+        vectorstore = Chroma(
             collection_name=COLLECTION_NAME,
             persist_directory=CHROMA_PATH,
             embedding_function=embedding_function
         )
 
-    vectorstore = Chroma(
-        collection_name=COLLECTION_NAME,
-        persist_directory=CHROMA_PATH,
-        embedding_function=embedding_function
-    )
+    # Always start from an empty collection so a half-built index is never reused.
+    vectorstore.reset_collection()
 
     for i in tqdm(range(0, len(all_splits), EMBED_BATCH_SIZE), desc="Embedding batches"):
-        batch = all_splits[i:i + EMBED_BATCH_SIZE]
-        vectorstore.add_documents(batch)
+        vectorstore.add_documents(all_splits[i:i + EMBED_BATCH_SIZE])
 
     return vectorstore
 
@@ -602,18 +620,18 @@ def build_or_load_vectorstore(all_splits, embedding_function):
 # RETRIEVAL ENGINE
 # =========================================================
 class BMWRetrievalEngine:
-    def __init__(self, vectorstore, manual_splits):
+    def __init__(self, vectorstore, manual_splits, code_splits=None):
         self.vectorstore = vectorstore
+        self.codes_by_id = {}
+        for doc in code_splits or []:
+            m = ERROR_CODE_PATTERN.search(doc.page_content)
+            if m:
+                self.codes_by_id[m.group(0).upper()] = doc
         self.manual_splits = manual_splits
         self.reranker = get_reranker()
         self.bm25_cache = {}
         self.build_bm25_indexes()
-        self.codes_retriever = self.vectorstore.as_retriever(
-            search_kwargs={
-                "k": 4,
-                "filter": {"source": CODES_SOURCE_NAME}
-            }
-        )
+
     def build_bm25_indexes(self):
         grouped = {}
 
@@ -633,14 +651,29 @@ class BMWRetrievalEngine:
                 grouped.setdefault((model, year), []).append(doc)
 
         for key, docs in grouped.items():
-            retriever = BM25Retriever.from_documents(docs)
+            retriever = BM25Retriever.from_documents(docs, preprocess_func=tokenize_for_bm25)
             retriever.k = BM25_K
             self.bm25_cache[key] = retriever
 
         print(f"[INIT] BM25 indexes built: {len(self.bm25_cache)}")
     
     def retrieve_code_docs(self, query: str):
-        return self.codes_retriever.invoke(query)
+        # Codes are identifiers: look them up exactly, never by similarity.
+        found = []
+        for code in ERROR_CODE_PATTERN.findall(query.upper()):
+            doc = self.codes_by_id.get(code)
+            if doc is not None and doc not in found:
+                found.append(doc)
+        return found
+
+    def has_enough_evidence(self, question: str, docs: List) -> bool:
+        if not docs:
+            return False
+        scores = self.reranker.predict(
+            [(question, doc.page_content) for doc in docs],
+            activation_fn=torch.nn.Identity()
+        )
+        return float(max(scores)) >= MIN_RELEVANCE_SCORE
 
     def filter_docs_by_metadata(
         self,
@@ -748,11 +781,11 @@ class BMWRetrievalEngine:
 
         return RRFHybridRetriever(bm25_retriever, vector_retriever)
 
-    def smart_manual_retrieve(self, query: str):
+    def smart_manual_retrieve(self, query: str, info: Optional[Dict[str, Optional[str]]] = None):
         normalized_query = normalize_user_query(query)
         retrieval_query = expand_query_for_retrieval(normalized_query)
 
-        info = extract_model_info(normalized_query)
+        info = info or extract_model_info(normalized_query)
         model = info["model"]
         year = info["year"]
 
@@ -776,6 +809,9 @@ class BMWRetrievalEngine:
 
             if model_docs:
                 return model_docs, "model_match", info
+
+            # Never answer from another car's manual when the model is known.
+            return [], "no_manual_for_model", info
 
         general_retriever = self.build_hybrid_retriever(model=None, year=None)
         general_docs = general_retriever.invoke(retrieval_query)
@@ -909,9 +945,10 @@ class BMWAssistantService:
 
             all_splits = self.manual_splits + self.code_splits
 
-            self.vectorstore = build_or_load_vectorstore(
+            self.vectorstore = build_vectorstore(
                 all_splits,
-                self.embedding_function
+                self.embedding_function,
+                self.vectorstore
             )
 
             with open(SPLITS_CACHE_PATH, "wb") as f:
@@ -923,19 +960,21 @@ class BMWAssistantService:
 
         self.retrieval_engine = BMWRetrievalEngine(
             vectorstore=self.vectorstore,
-            manual_splits=self.manual_splits
+            manual_splits=self.manual_splits,
+            code_splits=self.code_splits
         )
 
     def rebuild(self):
-        if os.path.exists(CHROMA_PATH):
-            shutil.rmtree(CHROMA_PATH)
-
+        # Reset the open collection instead of deleting files under a live client.
         if os.path.exists(SPLITS_CACHE_PATH):
             os.remove(SPLITS_CACHE_PATH)
 
         self.initialize()
 
     def rewrite_query_with_llm(self, query: str) -> str:
+        if not USE_LLM_REWRITE:
+            return normalize_user_query(query)
+
         try:
             rewritten = self.rewrite_chain.invoke({"query": query}).strip()
             rewritten = rewritten.replace('"', '')
@@ -987,6 +1026,7 @@ class BMWAssistantService:
         rewritten_query = self.rewrite_query_with_llm(normalized_query)
         
 
+        # Route and filter on the user's own words; the LLM rewrite is only a search query.
         (
             route,
             error_code,
@@ -995,27 +1035,27 @@ class BMWAssistantService:
             generation,
             has_model,
             _
-        ) = self.route_query(rewritten_query)
+        ) = self.route_query(normalized_query)
+        info = {"model": model, "year": year, "generation": generation}
 
         if route == "code_only":
-            code_docs = self.retrieval_engine.retrieve_code_docs(rewritten_query)
-            if code_docs:
-                docs = code_docs
-                retrieval_strategy = "code_lookup"
-            else:
-                docs, retrieval_strategy, _ = self.retrieval_engine.smart_manual_retrieve(rewritten_query)
+            docs = self.retrieval_engine.retrieve_code_docs(normalized_query)
+            strategy = "code_lookup" if docs else "code_not_found"
+            return route, strategy, error_code, model, year, generation, has_model, normalized_query, docs
 
-            return route, retrieval_strategy, error_code, model, year, generation, has_model, normalized_query, docs
+        docs, strategy, _ = self.retrieval_engine.smart_manual_retrieve(rewritten_query, info)
+        if not self.retrieval_engine.has_enough_evidence(normalized_query, docs):
+            docs = []
+            if strategy != "no_manual_for_model":
+                strategy = "insufficient_evidence"
 
         if route == "model_and_code":
-            code_docs = self.retrieval_engine.retrieve_code_docs(rewritten_query)
-            manual_docs, retrieval_strategy, _ = self.retrieval_engine.smart_manual_retrieve(rewritten_query)
-            docs = code_docs + manual_docs
+            code_docs = self.retrieval_engine.retrieve_code_docs(normalized_query)
+            if code_docs:
+                strategy = "code_lookup" if not docs else strategy
+            docs = code_docs + docs
 
-            return route, retrieval_strategy, error_code, model, year, generation, has_model, rewritten_query, docs
-
-        docs, retrieval_strategy, _ = self.retrieval_engine.smart_manual_retrieve(rewritten_query)
-        return route, retrieval_strategy, error_code, model, year, generation, has_model, rewritten_query, docs
+        return route, strategy, error_code, model, year, generation, has_model, rewritten_query, docs
 
 
     def answer_query(self, query: str):
@@ -1041,13 +1081,17 @@ class BMWAssistantService:
             docs=docs
         )
 
-        answer = self.qa_chain.invoke({
-            "input": query,
-            "context": context,
-            "warning_note": warning_note
-        })
+        if docs:
+            answer = self.qa_chain.invoke({
+                "input": query,
+                "context": context,
+                "warning_note": warning_note
+            })
+            answer = guardrail(context, answer)
+        else:
+            # No supporting evidence: decline without calling the LLM.
+            answer = NO_EVIDENCE_ANSWER
 
-        answer = guardrail(context, answer)
         sources = extract_sources(docs)
 
         return {
