@@ -313,7 +313,7 @@ if st.session_state.page == "home":
         examples = [
             "How do I turn on the headlights in my BMW?",
             "Apple CarPlay setup for BMW 3 Series (G20)",
-            "What does error code P0456 mean?",
+            "What does error code P0455 mean?",
             "How do I change the BMW X5 (G05) key battery?"
         ]
 
@@ -336,7 +336,7 @@ elif st.session_state.page == "ask":
         with col_input:
             query = st.text_input(
                 "Ask your question",
-                placeholder="BMW 320i 2020 how to reset oil light",
+                placeholder="BMW X7 2023 how to replace the wiper blades",
                 label_visibility="collapsed",
                 key="ask_query"
             )
@@ -351,7 +351,7 @@ elif st.session_state.page == "ask":
             <div class="card-title">ASK QUESTION GUIDE</div>
             <div class="answer-text">
                 <b>Supported:</b> model-specific questions, BMW feature usage, warning messages, and error codes.<br>
-                <b>Example:</b> BMW 320i 2020 how to reset oil light<br>
+                <b>Example:</b> BMW X7 2023 how to replace the wiper blades<br>
                 <b>Scope:</b> Designed for BMW owner manual assistance, not mechanical repair advice.
             </div>
         </div>

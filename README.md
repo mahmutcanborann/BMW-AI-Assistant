@@ -187,7 +187,7 @@ curl -X POST http://127.0.0.1:8000/rebuild-db
 - BMW 320i 2020 how to turn on headlights
 - What does error code P0455 mean?
 - Apple CarPlay setup BMW G20
-- How to reset oil service light
+- BMW X7 2023 how to replace the wiper blades
 
 ---
 
@@ -218,6 +218,7 @@ The manuals are copyrighted and not included, so you need your own copies to rep
 - No VIN-level precision
 - Depends on available manuals
 - Not intended for mechanical diagnosis
+- Independent personal project, not affiliated with or endorsed by BMW AG
 
 ---
 

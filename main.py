@@ -370,9 +370,11 @@ def extract_sources(docs):
     results = []
 
     for doc in docs:
+        page = doc.metadata.get("page")
         results.append({
             "source": doc.metadata.get("source", "unknown"),
-            "page": doc.metadata.get("page", "-")
+            # PyPDFLoader counts pages from 0; show the number a PDF viewer shows.
+            "page": page + 1 if isinstance(page, int) else "-"
         })
 
     return results
