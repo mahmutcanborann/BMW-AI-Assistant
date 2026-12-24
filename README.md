@@ -59,7 +59,7 @@ It is a multi-stage retrieval system with safety-aware design.
 ### 🧩 Query Intelligence
 
 - Query normalization
-- LLM-based query rewriting
+- LLM-based query rewriting (optional, off by default)
 - Feature-aware query expansion
 
 ### 🚗 BMW-Aware Logic
@@ -67,13 +67,13 @@ It is a multi-stage retrieval system with safety-aware design.
 - Model detection
 - Year extraction
 - Generation mapping
-- Error code recognition
+- Exact error code lookup
 
 ### 🛡 Safety Layer
 
 - Guardrails to reduce hallucinations
 - Context-grounded answers only
-- Controlled fallback responses
+- Declines when the evidence is too weak, the model has no manual, or the error code is unknown
 
 ---
 
@@ -108,6 +108,8 @@ project/
 │
 ├── main.py
 ├── app.py
+├── evaluate.py
+├── questions.csv
 ├── data/
 ├── chroma_db/
 ├── splits_cache.pkl
@@ -172,14 +174,42 @@ data/
 BMW_<MODEL>_<YEAR>.pdf
 ```
 
+If an index already exists, rebuild it after adding manuals (the backend must be running):
+
+```bash
+curl -X POST http://127.0.0.1:8000/rebuild-db
+```
+
 ---
 
 ## 💬 Example Queries
 
 - BMW 320i 2020 how to turn on headlights
-- What does error code P0456 mean?
+- What does error code P0455 mean?
 - Apple CarPlay setup BMW G20
 - How to reset oil service light
+
+---
+
+## 📊 Evaluation
+
+Retrieval was measured on 55 questions over 32 BMW owner's manuals (about 10,000 pages):
+
+| Metric | Result |
+|---|---|
+| Correct page ranked first | 28/40 (70%) |
+| Correct page in top 5 | 37/40 (92%) |
+| Out-of-scope questions declined | 15/15 |
+
+LLM query rewriting lowered the top-5 result to 34/40, so it is off by default. Set `USE_LLM_REWRITE=1` to turn it on.
+
+With the backend running:
+
+```bash
+python evaluate.py
+```
+
+The manuals are copyrighted and not included, so you need your own copies to reproduce these numbers. The test set is small, and it measures retrieval and refusal, not the wording of the generated answers.
 
 ---
 
